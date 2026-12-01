@@ -1,0 +1,40 @@
+name: Build Zed for Apple Silicon
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - .github/workflows/build-zed-arm64.yml
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 330
+    env:
+      CARGO_BUILD_JOBS: '2'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_DEV_INCREMENTAL: 'false'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prepare toolchain
+        run: |
+          df -h .
+          xcodebuild -version
+          xcrun --find metal || xcodebuild -downloadComponent MetalToolchain
+          command -v cmake || brew install cmake
+          rustc --version
+      - name: Build and package
+        run: |
+          script/bundle-mac -d aarch64-apple-darwin
+          app="$(find target/aarch64-apple-darwin/debug/bundle -type d -name '*.app' -print -quit)"
+          test -n "$app"
+          codesign --verify --deep "$app"
+          ditto -c -k --sequesterRsrc --keepParent "$app" Zed-arm64.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Zed-arm64
+          path: Zed-arm64.zip
+          if-no-files-found: error
+      - name: Report disk usage
+        if: always()
+        run: df -h .
