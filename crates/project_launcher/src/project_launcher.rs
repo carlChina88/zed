@@ -2,6 +2,8 @@
 //! tabs, and traces what they show back to source code. Only macOS can embed web views for now.
 
 #[cfg(target_os = "macos")]
+mod address_bar;
+#[cfg(target_os = "macos")]
 mod api_docs;
 #[cfg(target_os = "macos")]
 mod config;

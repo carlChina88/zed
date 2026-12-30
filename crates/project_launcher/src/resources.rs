@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 const HOST_BRIDGE: &str = include_str!("web/host_bridge.js");
 const PAGE_ADAPTER: &str = include_str!("web/page_adapter.js");
+const DETAIL_ADAPTER: &str = include_str!("web/detail_adapter.js");
 const PANEL_ADAPTER: &str = include_str!("web/panel_adapter.js");
 
 static BUILD: futures::lock::Mutex<()> = futures::lock::Mutex::new(());
@@ -48,7 +49,7 @@ impl Resources {
     }
 
     pub fn detail_script(&self) -> String {
-        host_bridge(&["native"])
+        host_bridge(&["native"]) + DETAIL_ADAPTER
     }
 
     pub fn panel_script(&self, initial_phone: &Value) -> String {

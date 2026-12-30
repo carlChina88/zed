@@ -14768,6 +14768,7 @@ dependencies = [
  "gpui_http_client",
  "i18n",
  "log",
+ "menu",
  "objc2 0.6.3",
  "objc2-app-kit 0.3.2",
  "objc2-core-location",

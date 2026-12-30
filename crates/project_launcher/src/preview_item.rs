@@ -1,5 +1,8 @@
 use crate::{
     Dismiss, PickElement, ReloadPreview, ToggleDebugPanel,
+    address_bar::{
+        ADDRESS_BAR_HEIGHT, AddressBar, AddressBarEvent, AddressBarState, display_route,
+    },
     api_docs::ApiDocs,
     config::{LauncherConfig, LauncherProject, PreviewGroup, PreviewKind},
     host,
@@ -15,8 +18,8 @@ use editor::Editor;
 use futures::{StreamExt as _, channel::mpsc};
 use gpui::{
     AnyWindowHandle, App, AsyncWindowContext, ClipboardEntry, ClipboardItem, Context,
-    DragMoveEvent, Empty, EntityId, EventEmitter, FocusHandle, Focusable, Render, SharedString,
-    Size, Subscription, Task, WeakEntity, Window, canvas, prelude::*, relative,
+    DragMoveEvent, Empty, Entity, EntityId, EventEmitter, FocusHandle, Focusable, Render,
+    SharedString, Size, Subscription, Task, WeakEntity, Window, canvas, prelude::*, relative, rgb,
 };
 use i18n::t;
 use serde::{Deserialize, Serialize};
@@ -30,12 +33,18 @@ use ui::{Tooltip, prelude::*};
 use url::Url;
 use util::ResultExt as _;
 use workspace::{
-    OpenOptions, OpenVisible, Toast, Workspace, item::Item, notifications::NotificationId,
+    OpenOptions, OpenVisible, Toast, Workspace, dock::DockPosition, item::Item,
+    notifications::NotificationId,
 };
+
+#[derive(Clone)]
+struct HiddenSidePanels {
+    docks: Vec<DockPosition>,
+    sidebar: bool,
+}
 
 const DEFAULT_PHONE_WIDTH: f32 = 393.;
 const DEFAULT_PHONE_HEIGHT: f32 = 852.;
-const PHONE_CORNER_RADIUS: f64 = 35.;
 const DEFAULT_PANEL_HEIGHT: f32 = 320.;
 const MIN_PANEL_HEIGHT: f32 = 180.;
 /// A height chosen in a large window must leave room for the page in a small one.
@@ -44,6 +53,8 @@ const MIN_PAGE_HEIGHT: f32 = 150.;
 const MIN_SIDE_PANEL_WIDTH: f32 = 360.;
 const PAGE_NAME_HEIGHT: f32 = 28.;
 const PHONE_GAP: f32 = 16.;
+/// The space above and below an address bar, and below the phone.
+const PHONE_MARGIN: f32 = 8.;
 const MIN_PHONE_SCALE: f32 = 0.3;
 const MAX_CLIPBOARD_FILES: usize = 20;
 const MAX_CLIPBOARD_FILE_BYTES: u64 = 20_000_000;
@@ -51,6 +62,7 @@ const MAX_CLIPBOARD_FILE_BYTES: u64 = 20_000_000;
 /// A hidden preview keeps its pages this long, so that going back and forth
 /// between it and the code doesn't reload them.
 const RELEASE_DELAY: Duration = Duration::from_secs(300);
+const NOTICE_DURATION: Duration = Duration::from_secs(5);
 
 /// What the user chose about the debug panels.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
@@ -98,6 +110,8 @@ pub struct ProjectPreview {
     /// The request that others are compared with, shared by all pages.
     baseline: Value,
     focus_handle: FocusHandle,
+    /// What the button for the side panels closed, to open the same again.
+    hidden_side_panels: Option<HiddenSidePanels>,
     window: AnyWindowHandle,
     is_picking: bool,
     is_hidden: bool,
@@ -108,18 +122,67 @@ pub struct ProjectPreview {
     _focus_subscription: Subscription,
 }
 
+/// The kinds of phones that the panel can simulate.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+enum PhoneModel {
+    #[default]
+    Island,
+    Notch,
+    Button,
+    Hole,
+    /// Only the page, without a phone around it.
+    Plain,
+}
+
+/// The edge around the screen of a phone, in the pixels of its page.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PhoneEdge {
+    width: f32,
+    corner_radius: f32,
+}
+
+impl PhoneModel {
+    fn edge(self) -> PhoneEdge {
+        let (width, corner_radius) = match self {
+            Self::Island => (5., 60.),
+            Self::Notch => (5., 48.),
+            Self::Button => (5., 28.),
+            Self::Hole => (5., 32.),
+            Self::Plain => (0., 0.),
+        };
+        PhoneEdge {
+            width,
+            corner_radius,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct PanelStatus {
+    errors: usize,
+    model: PhoneModel,
+}
+
 struct PreviewPage {
     project: LauncherProject,
+    /// Phones have one each, so that all addresses show at the same time.
+    address_bar: Option<Entity<AddressBar>>,
     web_view: Option<WebView>,
     panel: Option<WebView>,
     /// The size of the simulated phone, once the panel has chosen one.
     size: Option<(f32, f32)>,
+    model: PhoneModel,
+    error_count: usize,
     zoom: f32,
+    corner_radius: f32,
     address: Option<Url>,
     is_broken: bool,
     throttle: String,
     status: Option<SharedString>,
+    _status_timeout: Task<()>,
     _events: Option<[Task<()>; 2]>,
+    _address_bar_subscription: Option<Subscription>,
     _focus_subscription: Option<Subscription>,
 }
 
@@ -154,14 +217,28 @@ impl PreviewPage {
             .unwrap_or((DEFAULT_PHONE_WIDTH, DEFAULT_PHONE_HEIGHT))
     }
 
-    /// The page keeps the layout of the whole phone and is drawn smaller.
+    /// The size of the screen with the edge around it.
+    fn outer_size(&self) -> (f32, f32) {
+        let (width, height) = self.phone_size();
+        let edge = self.model.edge().width * 2.;
+        (width + edge, height + edge)
+    }
+
+    /// The page keeps the layout of the whole phone and is drawn smaller. Its
+    /// corners must not reach beyond the rounder ones of the edge.
     fn set_zoom(&mut self, zoom: f32) {
-        if self.zoom != zoom
-            && let Some(web_view) = &self.web_view
-        {
+        let Some(web_view) = &self.web_view else {
+            return;
+        };
+        if self.zoom != zoom {
             self.zoom = zoom;
             web_view.set_page_zoom(zoom.into());
-            web_view.round_corners(PHONE_CORNER_RADIUS * f64::from(zoom));
+        }
+        let edge = self.model.edge();
+        let radius = (edge.corner_radius - edge.width) * zoom;
+        if self.corner_radius != radius {
+            self.corner_radius = radius;
+            web_view.round_corners(radius.into());
         }
     }
 }
@@ -350,15 +427,21 @@ impl ProjectPreview {
                 .into_iter()
                 .map(|project| PreviewPage {
                     project,
+                    address_bar: None,
                     web_view: None,
                     panel: None,
                     size: None,
+                    model: PhoneModel::default(),
+                    error_count: 0,
                     zoom: 1.,
+                    corner_radius: 0.,
                     address: None,
                     is_broken: false,
                     throttle: "none".to_string(),
                     status: None,
+                    _status_timeout: Task::ready(()),
                     _events: None,
+                    _address_bar_subscription: None,
                     _focus_subscription: None,
                 })
                 .collect(),
@@ -369,6 +452,7 @@ impl ProjectPreview {
             detail: None,
             baseline: Value::Null,
             focus_handle,
+            hidden_side_panels: None,
             window: window.window_handle(),
             is_picking: false,
             is_hidden: false,
@@ -438,6 +522,7 @@ impl ProjectPreview {
     fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_web_views();
         self.window = window.window_handle();
+        self.create_address_bars(window, cx);
         let config = self.config.clone();
         self._start = cx.spawn_in(window, async move |this, cx| {
             let resources = cx
@@ -465,6 +550,192 @@ impl ProjectPreview {
             })
             .ok();
         });
+    }
+
+    fn create_address_bars(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        for index in 0..self.pages.len() {
+            let other_name = self
+                .other_phone(index)
+                .and_then(|other| self.pages.get(other))
+                .map(|page| page.project.name.clone().into());
+            let Some(page) = self.pages.get_mut(index).filter(|page| page.is_phone()) else {
+                continue;
+            };
+            let name = page.project.name.clone().into();
+            let address_bar = cx.new(|cx| AddressBar::new(name, other_name, window, cx));
+            page._address_bar_subscription =
+                Some(
+                    cx.subscribe_in(&address_bar, window, move |this, _, event, window, cx| {
+                        this.handle_address_bar_event(index, event, window, cx);
+                    }),
+                );
+            page.address_bar = Some(address_bar);
+        }
+    }
+
+    /// The next phone, for groups that show more than one.
+    fn other_phone(&self, index: usize) -> Option<usize> {
+        let count = self.pages.len();
+        (1..count)
+            .map(|offset| (index + offset) % count)
+            .find(|other| self.pages.get(*other).is_some_and(PreviewPage::is_phone))
+    }
+
+    fn handle_address_bar_event(
+        &mut self,
+        index: usize,
+        event: &AddressBarEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let script = match event {
+            AddressBarEvent::Back => "document.getElementById('routeBack').click()",
+            AddressBarEvent::Forward => "document.getElementById('routeForward').click()",
+            AddressBarEvent::Home => "document.getElementById('routeHome').click()",
+            AddressBarEvent::ForgetVisitedPages => "saveRecentPages([]);renderRecentPages()",
+            AddressBarEvent::Reload => {
+                if self.web_view(Source::Panel(index)).is_none() {
+                    return self.start(window, cx);
+                }
+                "rebuildAtCurrentRoute(false)"
+            }
+            AddressBarEvent::Open(address) => {
+                self.open_address(index, address, cx);
+                return self.focus_page(index, window, cx);
+            }
+            AddressBarEvent::OpenInOther => return self.open_in_other(index, cx),
+            AddressBarEvent::ShowErrors => {
+                self.active_panel = index;
+                if !self.layout.shows_side {
+                    self.layout.shows_side = true;
+                    cx.emit(PreviewEvent::LayoutChanged);
+                }
+                cx.notify();
+                "launcherShowLatestError()"
+            }
+            AddressBarEvent::ListVisitedPages => return self.list_visited_pages(index, cx),
+            AddressBarEvent::Leave => return self.focus_page(index, window, cx),
+        };
+        self.run_script(Source::Panel(index), script, cx);
+    }
+
+    fn focus_page(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.active_page = index;
+        self.focus_active_page(window, cx);
+    }
+
+    /// The panel turns what was typed into an address of its project.
+    fn open_address(&mut self, index: usize, address: &str, cx: &mut Context<Self>) {
+        let Some(panel) = self.web_view(Source::Panel(index)) else {
+            return;
+        };
+        let reply = panel.evaluate(&format!("launcherOpenAddress({})", Value::from(address)));
+        cx.spawn(async move |this, cx| {
+            let error = match reply.await {
+                Ok(Value::String(error)) => error,
+                Ok(_) => return,
+                Err(error) => format!("{error:#}"),
+            };
+            this.update(cx, |this, cx| this.show_status(index, error, cx))
+                .ok();
+        })
+        .detach();
+    }
+
+    fn open_in_other(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(other) = self.other_phone(index) else {
+            return;
+        };
+        let Some(route) = self
+            .pages
+            .get(index)
+            .and_then(|page| page.address.as_ref())
+            .map(address_route)
+        else {
+            return;
+        };
+        let Some(web_view) = self.web_view(Source::Page(other)) else {
+            return;
+        };
+        let reply = web_view.evaluate(&has_page_script(&route));
+        cx.spawn(async move |this, cx| {
+            // A page that cannot answer has not loaded, so there is no list of
+            // its pages to check.
+            let has_page = !matches!(reply.await, Ok(Value::Bool(false)));
+            this.update(cx, |this, cx| {
+                if has_page {
+                    this.open_address(other, &route, cx);
+                } else {
+                    this.show_status(other, t("This project does not have that page"), cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn list_visited_pages(&self, index: usize, cx: &mut Context<Self>) {
+        let Some(page) = self.pages.get(index) else {
+            return;
+        };
+        let Some((panel, address_bar)) = page.panel.as_ref().zip(page.address_bar.clone()) else {
+            return;
+        };
+        let reply = panel.evaluate("getRecentPages().map(({route,name})=>({route,name:name||''}))");
+        cx.spawn(async move |_, cx| {
+            let visited = serde_json::from_value(reply.await?)?;
+            address_bar.update(cx, |address_bar, cx| address_bar.set_visited(visited, cx));
+            anyhow::Ok(())
+        })
+        .detach_and_log_err(cx);
+    }
+
+    /// Shows a message for a while in place of the address.
+    fn show_status(
+        &mut self,
+        index: usize,
+        status: impl Into<SharedString>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(page) = self.pages.get_mut(index) else {
+            return;
+        };
+        page.status = Some(status.into());
+        page._status_timeout = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(NOTICE_DURATION).await;
+            this.update(cx, |this, cx| {
+                if let Some(page) = this.pages.get_mut(index).filter(|page| !page.is_broken) {
+                    page.status = None;
+                    cx.notify();
+                }
+            })
+            .ok();
+        });
+        cx.notify();
+    }
+
+    fn update_address_bars(&self, cx: &mut Context<Self>) {
+        for page in &self.pages {
+            let Some(address_bar) = &page.address_bar else {
+                continue;
+            };
+            let state = AddressBarState {
+                address: page
+                    .address
+                    .as_ref()
+                    .map(|address| display_route(&address_route(address)).to_string().into())
+                    .unwrap_or_default(),
+                url: page
+                    .address
+                    .as_ref()
+                    .map(|address| address.to_string().into())
+                    .unwrap_or_default(),
+                notice: page.status.clone(),
+                error_count: page.error_count,
+                width: page.outer_size().0 * page.zoom,
+            };
+            address_bar.update(cx, |address_bar, cx| address_bar.set_state(state, cx));
+        }
     }
 
     fn close_web_views(&mut self) {
@@ -506,7 +777,6 @@ impl ProjectPreview {
         match page.project.preview {
             PreviewKind::Desktop => web_view.native_view().set_background(gpui::white(), cx),
             PreviewKind::Mobile => {
-                web_view.round_corners(PHONE_CORNER_RADIUS);
                 web_view
                     .native_view()
                     .set_background(cx.theme().colors().editor_background, cx);
@@ -519,7 +789,14 @@ impl ProjectPreview {
         }));
 
         let (panel, panel_events) = WebView::new(Origin::files(), window, cx)?;
-        panel.native_view().set_background(gpui::white(), cx);
+        // The window has one color behind all of its web views, and it shows in
+        // the corners of the phones.
+        let background = if page.is_phone() {
+            cx.theme().colors().editor_background
+        } else {
+            gpui::white()
+        };
+        panel.native_view().set_background(background, cx);
         reserve_actions(&panel);
         panel.set_document_start_script(&resources.panel_script(&json!({
             "url": address.as_str(),
@@ -539,6 +816,8 @@ impl ProjectPreview {
         page.web_view = Some(web_view);
         page.panel = Some(panel);
         page.zoom = 1.;
+        page.corner_radius = 0.;
+        page.error_count = 0;
         page.status = None;
         page._events = Some([
             Self::listen(Source::Page(index), page_events, window, cx),
@@ -799,7 +1078,16 @@ impl ProjectPreview {
                     }
                 }
             }
-            "cef-navigate" => self.navigate(index, &request)?,
+            "panel-status" => {
+                let status = serde_json::from_value::<PanelStatus>(request)?;
+                page.error_count = status.errors;
+                page.model = status.model;
+                cx.notify();
+            }
+            "cef-navigate" => {
+                self.navigate(index, &request)?;
+                cx.notify();
+            }
             "cef-throttle" => {
                 page.throttle = request["profile"].as_str().unwrap_or("none").to_string();
                 let profile = Value::from(page.throttle.clone());
@@ -824,6 +1112,7 @@ impl ProjectPreview {
                 let route = request["route"].as_str().unwrap_or_default().to_string();
                 let home = page.project.url.as_ref().context("no address")?;
                 page.address = Some(page_address(home, &route).context("the route is invalid")?);
+                cx.notify();
                 let key = route_key(&page.project.id);
                 let store = KeyValueStore::global(cx);
                 cx.background_spawn(async move { store.write_kvp(key, route).await })
@@ -981,7 +1270,12 @@ impl ProjectPreview {
         }
         let resources = self.resources.as_ref().context("the panel is not ready")?;
         let (web_view, events) = WebView::new(Origin::files(), window, cx)?;
-        web_view.native_view().set_background(gpui::white(), cx);
+        let background = if self.has_phones() {
+            cx.theme().colors().editor_background
+        } else {
+            gpui::white()
+        };
+        web_view.native_view().set_background(background, cx);
         reserve_actions(&web_view);
         web_view.set_document_start_script(&resources.detail_script());
         web_view.open_file(&resources.directory, "detail.html");
@@ -1025,6 +1319,7 @@ impl ProjectPreview {
         let workspace = self.workspace.clone();
         let workspace_window = self.workspace_window;
         let preview_id = cx.entity_id();
+        page._status_timeout = Task::ready(());
         page.status = Some(t("Finding the source code…").into());
         cx.notify();
         self.trace = cx.spawn_in(window, async move |this, cx| {
@@ -1050,9 +1345,9 @@ impl ProjectPreview {
                 }
                 if let Some(page) = this.pages.get_mut(index) {
                     page.status = None;
-                    if let Err(error) = result {
-                        page.show_error(&error);
-                    }
+                }
+                if let Err(error) = result {
+                    this.show_status(index, format!("{error:#}"), cx);
                 }
                 cx.notify();
             })
@@ -1263,6 +1558,15 @@ impl ProjectPreview {
                         this.toggle_panel(&ToggleDebugPanel, window, cx);
                     })),
             )
+            .when(self.is_tab, |this| {
+                this.child(
+                    IconButton::new("toggle-side-panels", IconName::ThreadsSidebarLeftOpen)
+                        .tooltip(Tooltip::text(t("Hide or Show All Side Panels")))
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.toggle_side_panels(window, cx)),
+                        ),
+                )
+            })
             .child(if self.is_tab {
                 IconButton::new("open-in-window", IconName::Maximize)
                     .tooltip(Tooltip::text(t("Open in Tool Window")))
@@ -1272,6 +1576,57 @@ impl ProjectPreview {
                     .tooltip(Tooltip::text(t("Move to Zed Tab")))
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(PreviewEvent::MoveToTab)))
             })
+    }
+
+    /// Zed's own command for all docks leaves out the sidebar with the threads.
+    fn toggle_side_panels(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(workspace) = self.workspace.upgrade() else {
+            return;
+        };
+        let docks = workspace.read(cx).all_docks().map(Clone::clone);
+        let multi_workspace = workspace
+            .read(cx)
+            .multi_workspace()
+            .and_then(|multi_workspace| multi_workspace.upgrade());
+        let open = HiddenSidePanels {
+            docks: docks
+                .iter()
+                .map(|dock| dock.read(cx))
+                .filter(|dock| dock.is_open())
+                .map(|dock| dock.position())
+                .collect(),
+            sidebar: multi_workspace
+                .as_ref()
+                .is_some_and(|multi_workspace| multi_workspace.read(cx).sidebar_open()),
+        };
+        let hide = !open.docks.is_empty() || open.sidebar;
+        let affected = if hide {
+            self.hidden_side_panels = Some(open.clone());
+            open
+        } else {
+            self.hidden_side_panels.take().unwrap_or(HiddenSidePanels {
+                docks: vec![DockPosition::Left],
+                sidebar: false,
+            })
+        };
+        window.defer(cx, move |window, cx| {
+            for dock in docks {
+                dock.update(cx, |dock, cx| {
+                    if affected.docks.contains(&dock.position()) {
+                        dock.set_open(!hide, window, cx);
+                    }
+                });
+            }
+            if let Some(multi_workspace) = multi_workspace.filter(|_| affected.sidebar) {
+                multi_workspace.update(cx, |multi_workspace, cx| {
+                    if hide {
+                        multi_workspace.close_sidebar(window, cx);
+                    } else {
+                        multi_workspace.open_sidebar(cx);
+                    }
+                });
+            }
+        });
     }
 
     fn open_in_window(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1298,7 +1653,7 @@ impl ProjectPreview {
         let phones = self
             .pages
             .iter()
-            .map(PreviewPage::phone_size)
+            .map(PreviewPage::outer_size)
             .collect::<Vec<_>>();
         let panel_width = if self.shows_panel() {
             MIN_SIDE_PANEL_WIDTH
@@ -1307,7 +1662,7 @@ impl ProjectPreview {
         };
         let scale = phone_scale(
             area.width.as_f32() - panel_width,
-            area.height.as_f32() - PAGE_NAME_HEIGHT,
+            area.height.as_f32() - ADDRESS_BAR_HEIGHT - PHONE_MARGIN * 3.,
             &phones,
         );
         for page in &mut self.pages {
@@ -1337,21 +1692,16 @@ impl ProjectPreview {
         .size_full()
     }
 
-    fn render_page(&self, page: &PreviewPage, cx: &App) -> impl IntoElement + use<> {
-        let is_phone = page.is_phone();
+    fn render_page(&self, page: &PreviewPage, cx: &App) -> AnyElement {
+        if page.is_phone() {
+            return Self::render_phone(page).into_any_element();
+        }
         let shows_name = self.pages.len() > 1;
-        let (width, height) = page.phone_size();
         v_flex()
             .h_full()
             .min_w_0()
-            .map(|this| {
-                if is_phone {
-                    this.flex_none().w(px((width * page.zoom).round()))
-                } else {
-                    this.flex_1()
-                }
-            })
-            .when(is_phone || shows_name || page.status.is_some(), |this| {
+            .flex_1()
+            .when(shows_name || page.status.is_some(), |this| {
                 this.child(
                     h_flex()
                         .w_full()
@@ -1372,15 +1722,90 @@ impl ProjectPreview {
                 div()
                     .min_h_0()
                     .w_full()
-                    .map(|this| {
-                        if is_phone {
-                            this.flex_none().h(px((height * page.zoom).ceil()))
-                        } else {
-                            this.flex_1()
-                        }
-                    })
+                    .flex_1()
                     .child(web_view.native_view().clone())
             }))
+            .into_any_element()
+    }
+
+    /// The address bar is as wide as the phone below it.
+    fn render_phone(page: &PreviewPage) -> impl IntoElement + use<> {
+        let (width, height) = page.phone_size();
+        let (width, height) = ((width * page.zoom).round(), (height * page.zoom).ceil());
+        let model_edge = page.model.edge();
+        let edge = (model_edge.width * page.zoom).round();
+        let radius = px(model_edge.corner_radius * page.zoom);
+        let screen = page.web_view.as_ref().map(|web_view| {
+            div()
+                .absolute()
+                .left(px(edge))
+                .top(px(edge))
+                .w(px(width))
+                .h(px(height))
+                .child(web_view.native_view().clone())
+        });
+        v_flex()
+            .h_full()
+            .flex_none()
+            .w(px(width + edge * 2.))
+            .pt(px(PHONE_MARGIN))
+            .gap(px(PHONE_MARGIN))
+            .children(page.address_bar.clone())
+            .child(
+                div()
+                    .relative()
+                    .flex_none()
+                    .w_full()
+                    .h(px(height + edge * 2.))
+                    .rounded(radius)
+                    .children(screen)
+                    .when(page.model != PhoneModel::Plain, |this| {
+                        this.children(Self::render_side_buttons(page))
+                            .child(
+                                // Painted over the page, so that its inner
+                                // corners round the screen.
+                                div()
+                                    .absolute()
+                                    .inset_0()
+                                    .rounded(radius)
+                                    .border(px(edge))
+                                    .border_color(rgb(0xd8d8dc)),
+                            )
+                            .child(
+                                div()
+                                    .absolute()
+                                    .inset_0()
+                                    .rounded(radius)
+                                    .border_1()
+                                    .border_color(rgb(0xb4b4ba)),
+                            )
+                    }),
+            )
+    }
+
+    /// Volume on the left and power on the right.
+    fn render_side_buttons(page: &PreviewPage) -> Vec<impl IntoElement + use<>> {
+        let button = |is_left: bool, top: f32, height: f32| {
+            div()
+                .absolute()
+                .top(px(top * page.zoom))
+                .h(px(height * page.zoom))
+                .w(px(4.))
+                .map(|this| {
+                    if is_left {
+                        this.left(px(-2.))
+                    } else {
+                        this.right(px(-2.))
+                    }
+                })
+                .rounded_xs()
+                .bg(rgb(0xb4b4ba))
+        };
+        vec![
+            button(true, 170., 56.),
+            button(true, 238., 56.),
+            button(false, 200., 90.),
+        ]
     }
 
     fn render_detail(&self) -> Option<impl IntoElement + use<>> {
@@ -1532,6 +1957,32 @@ fn route_key(project_id: &str) -> String {
     format!("project_launcher.route.{project_id}")
 }
 
+/// The part of an address after the host.
+fn address_route(address: &Url) -> String {
+    let mut route = address.path().to_string();
+    if let Some(query) = address.query() {
+        route = format!("{route}?{query}");
+    }
+    if let Some(fragment) = address.fragment() {
+        route = format!("{route}#{fragment}");
+    }
+    route
+}
+
+/// Whether the page's router knows a route. Pages without such a list are
+/// taken to have it.
+fn has_page_script(route: &str) -> String {
+    let path = match route.split_once("#/") {
+        Some((_, path)) => format!("/{path}"),
+        None => route.to_string(),
+    };
+    let path = Value::from(path.split(['?', '#']).next().unwrap_or_default());
+    format!(
+        "!Array.isArray(window.__uniRoutes)||\
+         __uniRoutes.some(({{path,alias}})=>path==={path}||alias==={path})"
+    )
+}
+
 fn page_address(home: &Url, route: &str) -> Option<Url> {
     if !route.starts_with('/') {
         return None;
@@ -1639,6 +2090,7 @@ impl Render for ProjectPreview {
             });
         }
         self.scale_phones();
+        self.update_address_bars(cx);
         let has_phones = self.has_phones();
         let shows_panel = self.shows_panel();
         let shows_detail_over_page = self.detail.is_some() && !has_phones && shows_panel;
@@ -1793,6 +2245,10 @@ mod tests {
             page_address(&home, "/#/list?page=2").map(String::from),
             Some("http://127.0.0.1:5173/#/list?page=2".to_string())
         );
+        let address = Url::parse("http://127.0.0.1:5173/?from=home#/pages/list?page=2")?;
+        assert_eq!(address_route(&address), "/?from=home#/pages/list?page=2");
+        assert!(has_page_script("/#/pages/list?page=2").contains(r#"path==="/pages/list"||"#));
+        assert!(has_page_script("/about?page=2").contains(r#"path==="/about"||"#));
         assert_eq!(page_address(&home, "//example.com/"), None);
         assert_eq!(page_address(&home, "https://example.com/"), None);
         Ok(())

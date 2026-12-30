@@ -25,6 +25,7 @@ futures.workspace = true
 http_client.workspace = true
 i18n.workspace = true
 log.workspace = true
+menu.workspace = true
 objc2.workspace = true
 objc2-app-kit = { workspace = true, features = [
     "NSAlert",
