@@ -156,6 +156,78 @@ addEventListener("DOMContentLoaded", () => {
     if (node) openLevels(node, node.open ? 0 : Infinity);
   };
 
+  // Tells what each request is for, in the words of its documentation.
+  const apiNames = new Map();
+  const nameRequest = async (row) => {
+    const item = requests.get(row.dataset.id);
+    if (!item) return;
+    const path = new URL(item.data.url).pathname;
+    const method = item.data.method.toLowerCase();
+    const key = `${method} ${path}`;
+    if (!apiNames.has(key)) {
+      const reply = chrome.runtime.sendNativeMessage("local.project.launcher", { action: "api-name", path, method });
+      apiNames.set(key, reply.then((answer) => answer?.name, () => void apiNames.delete(key)));
+    }
+    const name = await apiNames.get(key);
+    if (!name || row.querySelector(".api-title")) return;
+    const title = document.createElement("div");
+    title.className = "api-title";
+    title.textContent = name;
+    row.cells[1].append(title);
+    row.title = `${name}\n${row.title}`;
+    if (byId("filter").value.trim()) applyFilter();
+  };
+  new MutationObserver((changes) => {
+    // Sorting moves the rows, which counts as adding them.
+    for (const { addedNodes } of changes) for (const row of addedNodes) if (!row.querySelector?.(".api-title")) nameRequest(row);
+  }).observe(byId("reqList"), { childList: true });
+
+  // The columns of the requests keep the widths they are dragged to. A list that
+  // gets wider than the panel scrolls sideways.
+  const table = byId("reqList").closest("table");
+  const headers = [...table.tHead.rows[0].cells];
+  const widthsKey = "launcherRequestColumns";
+  const columns = [...table.querySelectorAll("col")];
+  const defaultWidths = columns.map((column) => column.style.width);
+  const setColumns = (widths) => {
+    // The last column takes the room that is left.
+    columns.forEach((column, index) => {
+      column.style.width = !widths ? defaultWidths[index] : index < columns.length - 1 ? `${widths[index]}px` : "";
+    });
+    table.style.minWidth = widths ? `${widths.reduce((sum, width) => sum + width, 0)}px` : "560px";
+  };
+  const showColumns = () => {
+    const widths = JSON.parse(localStorage.getItem(widthsKey) ?? "null");
+    setColumns(widths?.length === headers.length ? widths : null);
+  };
+  for (const [index, header] of headers.slice(0, -1).entries()) {
+    const handle = document.createElement("span");
+    handle.className = "column-handle";
+    handle.title = "拖动调整列宽，双击恢复";
+    handle.onpointerdown = (down) => {
+      down.preventDefault();
+      handle.setPointerCapture(down.pointerId);
+      const widths = headers.map((cell) => Math.round(cell.getBoundingClientRect().width));
+      widths[widths.length - 1] = Math.min(widths.at(-1), 90);
+      const before = widths[index];
+      handle.onpointermove = (move) => {
+        widths[index] = Math.max(48, Math.round(before + move.clientX - down.clientX));
+        setColumns(widths);
+      };
+      handle.onlostpointercapture = () => {
+        if (widths[index] !== before) localStorage.setItem(widthsKey, JSON.stringify(widths));
+        handle.onpointermove = handle.onlostpointercapture = null;
+      };
+    };
+    handle.ondblclick = () => {
+      localStorage.removeItem(widthsKey);
+      showColumns();
+    };
+    header.append(handle);
+  }
+  addEventListener("storage", showColumns);
+  showColumns();
+
   // The details view takes over the first style sheet of this page only.
   document.querySelector("style").append(`
     .level-buttons{display:inline-flex;align-items:center;gap:2px;white-space:nowrap;color:#5f6368}
@@ -165,6 +237,9 @@ addEventListener("DOMContentLoaded", () => {
   `);
   const style = document.createElement("style");
   style.textContent = `
+    .column-handle{position:absolute;z-index:1;top:0;right:0;bottom:0;width:9px;cursor:col-resize;touch-action:none}
+    .column-handle:hover,.column-handle:active{background:linear-gradient(to left,#1a73e8 2px,transparent 2px)}
+    .api-title{overflow:hidden;text-overflow:ellipsis;color:#1a73e8;font:12px/1.5 -apple-system,sans-serif}
     .stage{position:fixed!important;left:-4000px!important;top:0;width:600px!important;height:1000px!important;visibility:hidden;overflow:visible!important}
     .pc-preview #phone{flex:none!important;width:var(--w)!important;height:var(--h)!important}
     #split,#toggleDebug,#close{display:none!important}

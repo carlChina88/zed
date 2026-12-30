@@ -9,17 +9,19 @@ use objc2::{
     runtime::{AnyObject, Bool, NSObject, NSObjectProtocol, ProtocolObject},
 };
 use objc2_app_kit::{
-    NSAlert, NSAlertFirstButtonReturn, NSModalResponse, NSModalResponseOK, NSOpenPanel, NSTextField,
+    NSAlert, NSAlertFirstButtonReturn, NSBitmapImageFileType, NSBitmapImageRep, NSImage,
+    NSModalResponse, NSModalResponseOK, NSOpenPanel, NSTextField,
 };
 use objc2_foundation::{
-    NSArray, NSData, NSError, NSPoint, NSRect, NSSize, NSString, NSURL, NSURLRequest, NSURLResponse,
+    NSArray, NSData, NSDictionary, NSError, NSNumber, NSPoint, NSRect, NSSize, NSString, NSURL,
+    NSURLRequest, NSURLResponse,
 };
 use objc2_web_kit::{
-    WKDownload, WKDownloadDelegate, WKFrameInfo, WKNavigation, WKNavigationAction,
+    WKContentWorld, WKDownload, WKDownloadDelegate, WKFrameInfo, WKNavigation, WKNavigationAction,
     WKNavigationActionPolicy, WKNavigationDelegate, WKNavigationResponse,
     WKNavigationResponsePolicy, WKOpenPanelParameters, WKScriptMessage, WKScriptMessageHandler,
-    WKUIDelegate, WKUserContentController, WKUserScript, WKUserScriptInjectionTime, WKWebView,
-    WKWebViewConfiguration, WKWindowFeatures,
+    WKSnapshotConfiguration, WKUIDelegate, WKUserContentController, WKUserScript,
+    WKUserScriptInjectionTime, WKWebView, WKWebViewConfiguration, WKWindowFeatures,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -529,6 +531,13 @@ impl WebView {
         ))
     }
 
+    /// Gives the page a size to lay out in until it is first drawn, which does
+    /// not happen while its window is out of sight.
+    pub fn set_initial_size(&self, width: f32, height: f32) {
+        self.web_view
+            .setFrameSize(NSSize::new(width.into(), height.into()));
+    }
+
     pub fn native_view(&self) -> &NativeView {
         &self.native_view
     }
@@ -626,27 +635,7 @@ impl WebView {
             "(()=>{{try{{return JSON.stringify({{result:({expression})??null}})}}\
              catch(error){{return JSON.stringify({{error:String(error?.message||error)}})}}}})()"
         );
-        let (sender, receiver) = oneshot::channel();
-        let sender = Cell::new(Some(sender));
-        let completion = RcBlock::new(move |value: *mut AnyObject, error: *mut NSError| {
-            // SAFETY: WebKit passes either null or an object that lives for
-            // the duration of the call.
-            let result = unsafe {
-                if let Some(error) = error.as_ref() {
-                    Err(anyhow!("{}", error.localizedDescription()))
-                } else {
-                    value
-                        .as_ref()
-                        .and_then(|value| value.downcast_ref::<NSString>())
-                        .map(|value| value.to_string())
-                        .context("the page returned no value")
-                }
-            };
-            if let Some(sender) = sender.take() {
-                // The caller may have stopped waiting.
-                sender.send(result).ok();
-            }
-        });
+        let (completion, receiver) = text_completion();
         // SAFETY: As in `open`. WebKit copies the block.
         unsafe {
             self.web_view.evaluateJavaScript_completionHandler(
@@ -656,6 +645,107 @@ impl WebView {
         };
         async move { parse_reply(&receiver.await.context("the page was closed")??) }
     }
+
+    /// Runs the body of an async function in the page and returns its result.
+    pub fn call(
+        &self,
+        body: &str,
+    ) -> Result<impl Future<Output = Result<Value>> + 'static + use<>> {
+        let main_thread =
+            MainThreadMarker::new().context("web views only run on the main thread")?;
+        let script = format!(
+            "try{{return JSON.stringify({{result:(await(async()=>{{{body}\n}})())??null}})}}\
+             catch(error){{return JSON.stringify({{error:String(error?.message||error)}})}}"
+        );
+        let (completion, receiver) = text_completion();
+        // SAFETY: As in `open`. There are no arguments, and WebKit copies the
+        // block.
+        unsafe {
+            self.web_view
+                .callAsyncJavaScript_arguments_inFrame_inContentWorld_completionHandler(
+                    &NSString::from_str(&script),
+                    None,
+                    None,
+                    &WKContentWorld::pageWorld(main_thread),
+                    Some(&completion),
+                )
+        };
+        Ok(async move { parse_reply(&receiver.await.context("the page was closed")??) })
+    }
+
+    /// Draws what the page shows as a PNG image.
+    pub fn take_snapshot(
+        &self,
+        width: Option<f64>,
+    ) -> Result<impl Future<Output = Result<Vec<u8>>> + 'static + use<>> {
+        let main_thread =
+            MainThreadMarker::new().context("web views only run on the main thread")?;
+        let (sender, receiver) = oneshot::channel();
+        let sender = Cell::new(Some(sender));
+        let completion = RcBlock::new(move |image: *mut NSImage, error: *mut NSError| {
+            // SAFETY: WebKit passes either null or an object that lives for
+            // the duration of the call.
+            let result = unsafe {
+                if let Some(error) = error.as_ref() {
+                    Err(anyhow!("{}", error.localizedDescription()))
+                } else {
+                    image
+                        .as_ref()
+                        .and_then(|image| image.TIFFRepresentation())
+                        .and_then(|data| NSBitmapImageRep::imageRepWithData(&data))
+                        .and_then(|image| {
+                            image.representationUsingType_properties(
+                                NSBitmapImageFileType::PNG,
+                                &NSDictionary::new(),
+                            )
+                        })
+                        .map(|data| data.to_vec())
+                        .context("the page could not be drawn")
+                }
+            };
+            if let Some(sender) = sender.take() {
+                // The caller may have stopped waiting.
+                sender.send(result).ok();
+            }
+        });
+        // SAFETY: As in `open`. WebKit copies the block.
+        unsafe {
+            let configuration = WKSnapshotConfiguration::new(main_thread);
+            let width = width.map(NSNumber::new_f64);
+            configuration.setSnapshotWidth(width.as_deref());
+            self.web_view
+                .takeSnapshotWithConfiguration_completionHandler(Some(&configuration), &completion);
+        }
+        Ok(async move { receiver.await.context("the page was closed")? })
+    }
+}
+
+type Completion = RcBlock<dyn Fn(*mut AnyObject, *mut NSError)>;
+
+/// Receives the text that a script returned.
+fn text_completion() -> (Completion, oneshot::Receiver<Result<String>>) {
+    let (sender, receiver) = oneshot::channel();
+    let sender = Cell::new(Some(sender));
+    let completion = RcBlock::new(move |value: *mut AnyObject, error: *mut NSError| {
+        // SAFETY: WebKit passes either null or an object that lives for
+        // the duration of the call.
+        let result = unsafe {
+            if let Some(error) = error.as_ref() {
+                Err(anyhow!("{}", error.localizedDescription()))
+            } else {
+                value
+                    .as_ref()
+                    .and_then(|value| value.downcast_ref::<NSString>())
+                    .map(|value| value.to_string())
+                    .context("the page returned no value")
+            }
+        };
+        if let Some(sender) = sender.take() {
+            // The caller may have stopped waiting.
+            sender.send(result).ok();
+        }
+    });
+    (completion, receiver)
 }
 
 impl Drop for WebView {

@@ -5,6 +5,7 @@ use crate::{
     },
     api_docs::ApiDocs,
     config::{LauncherConfig, LauncherProject, PreviewGroup, PreviewKind},
+    control::Activity,
     host,
     location::{self, LocationRequest},
     resources::Resources,
@@ -17,7 +18,7 @@ use db::kvp::KeyValueStore;
 use editor::Editor;
 use futures::{StreamExt as _, channel::mpsc};
 use gpui::{
-    AnyWindowHandle, App, AsyncWindowContext, ClipboardEntry, ClipboardItem, Context,
+    AnyWindowHandle, App, AsyncWindowContext, ClickEvent, ClipboardEntry, ClipboardItem, Context,
     DragMoveEvent, Empty, Entity, EntityId, EventEmitter, FocusHandle, Focusable, Render,
     SharedString, Size, Subscription, Task, WeakEntity, Window, canvas, prelude::*, relative, rgb,
 };
@@ -32,10 +33,7 @@ use std::{
 use ui::{Tooltip, prelude::*};
 use url::Url;
 use util::ResultExt as _;
-use workspace::{
-    OpenOptions, OpenVisible, Toast, Workspace, dock::DockPosition, item::Item,
-    notifications::NotificationId,
-};
+use workspace::{OpenOptions, OpenVisible, Workspace, dock::DockPosition, item::Item};
 
 #[derive(Clone)]
 struct HiddenSidePanels {
@@ -50,6 +48,7 @@ const MIN_PANEL_HEIGHT: f32 = 180.;
 /// A height chosen in a large window must leave room for the page in a small one.
 const MAX_PANEL_SHARE: f32 = 0.75;
 const MIN_PAGE_HEIGHT: f32 = 150.;
+const INITIAL_PAGE_SIZE: (f32, f32) = (1280., 800.);
 const MIN_SIDE_PANEL_WIDTH: f32 = 360.;
 const PAGE_NAME_HEIGHT: f32 = 28.;
 const PHONE_GAP: f32 = 16.;
@@ -71,6 +70,9 @@ pub struct PanelLayout {
     bottom_height: f32,
     shows_bottom: bool,
     shows_side: bool,
+    /// The room that phones must leave for the panel beside them. It takes
+    /// whatever else they leave too.
+    side_width: Option<f32>,
 }
 
 impl Default for PanelLayout {
@@ -79,6 +81,7 @@ impl Default for PanelLayout {
             bottom_height: DEFAULT_PANEL_HEIGHT,
             shows_bottom: true,
             shows_side: true,
+            side_width: None,
         }
     }
 }
@@ -116,7 +119,6 @@ pub struct ProjectPreview {
     is_picking: bool,
     is_hidden: bool,
     error: Option<SharedString>,
-    trace: Task<()>,
     release: Task<()>,
     _start: Task<()>,
     _focus_subscription: Subscription,
@@ -196,6 +198,15 @@ struct RequestDetail {
     _events: Task<()>,
 }
 
+/// What a program can operate of a project.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum ControlTarget {
+    #[default]
+    Page,
+    Panel,
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Source {
     Page(usize),
@@ -256,66 +267,15 @@ struct PageEvent {
 
 struct DraggedDivider;
 
-#[derive(Debug, Deserialize, PartialEq)]
-struct ResolvedSource {
+struct DraggedSideDivider;
+
+struct SourceLocation {
     file: String,
     line: Option<u32>,
     column: Option<u32>,
-    #[serde(default)]
-    field: Option<SourceField>,
-    #[serde(default)]
-    trace: Option<SourceTrace>,
 }
 
-#[derive(Debug, Deserialize, PartialEq)]
-struct SourceField {
-    #[serde(default)]
-    prop: String,
-}
-
-#[derive(Debug, Deserialize, PartialEq)]
-struct SourceTrace {
-    #[serde(default)]
-    steps: Vec<TraceStep>,
-    #[serde(default)]
-    chains: Vec<TraceChain>,
-}
-
-#[derive(Debug, Deserialize, PartialEq)]
-struct TraceStep {
-    #[serde(default)]
-    label: String,
-    #[serde(default)]
-    field: String,
-}
-
-#[derive(Debug, Deserialize, PartialEq)]
-struct TraceChain {
-    api: usize,
-}
-
-impl ResolvedSource {
-    fn summary(&self) -> String {
-        let mut lines = Vec::new();
-        if let Some(field) = self.field.as_ref().filter(|field| !field.prop.is_empty()) {
-            lines.push(field.prop.clone());
-        }
-        if let Some(trace) = &self.trace {
-            for step in trace
-                .chains
-                .iter()
-                .filter_map(|chain| trace.steps.get(chain.api))
-            {
-                lines.push(if step.field.is_empty() {
-                    step.label.clone()
-                } else {
-                    format!("{} → {}", step.label, step.field)
-                });
-            }
-        }
-        lines.join("\n")
-    }
-
+impl SourceLocation {
     /// The host counts lines and columns from 1.
     fn position(&self) -> Option<(u32, u32)> {
         let row = self.line?.checked_sub(1)?;
@@ -457,13 +417,49 @@ impl ProjectPreview {
             is_picking: false,
             is_hidden: false,
             error: None,
-            trace: Task::ready(()),
             release: Task::ready(()),
             _start: Task::ready(()),
             _focus_subscription: focus_subscription,
         };
         preview.start(window, cx);
+        crate::control::register(cx.weak_entity(), cx);
         preview
+    }
+
+    pub fn contains(&self, project: &str) -> bool {
+        self.pages.iter().any(|page| page.project.id == project)
+    }
+
+    pub fn describe_pages(&self) -> Vec<Value> {
+        self.pages
+            .iter()
+            .map(|page| {
+                json!({
+                    "project": page.project.id,
+                    "name": page.project.name,
+                    "address": page.address,
+                    "is_phone": page.is_phone(),
+                    "is_ready": page.web_view.is_some() && page.panel.is_some(),
+                    "is_visible": !self.is_hidden,
+                    "is_broken": page.is_broken,
+                    "error_count": page.error_count,
+                    "error": self.error,
+                })
+            })
+            .collect()
+    }
+
+    pub fn control_view(&self, project: &str, target: ControlTarget) -> Result<&WebView> {
+        let index = self
+            .pages
+            .iter()
+            .position(|page| page.project.id == project)
+            .context("the project is not open")?;
+        self.web_view(match target {
+            ControlTarget::Page => Source::Page(index),
+            ControlTarget::Panel => Source::Panel(index),
+        })
+        .context("the page is not loaded, open the project again")
     }
 
     pub fn set_workspace(&mut self, workspace: WeakEntity<Workspace>, window: AnyWindowHandle) {
@@ -774,6 +770,12 @@ impl ProjectPreview {
             .unwrap_or_else(|| home.clone());
 
         let (web_view, page_events) = WebView::new(Origin::of(home), window, cx)?;
+        let (width, height) = if page.is_phone() {
+            page.phone_size()
+        } else {
+            INITIAL_PAGE_SIZE
+        };
+        web_view.set_initial_size(width, height);
         match page.project.preview {
             PreviewKind::Desktop => web_view.native_view().set_background(gpui::white(), cx),
             PreviewKind::Mobile => {
@@ -958,7 +960,17 @@ impl ProjectPreview {
             "dom-picked" => {
                 self.active_panel = index;
                 self.set_picking(false, cx);
-                self.trace_element(index, event.id, window, cx);
+                if !self.shows_panel() {
+                    self.toggle_panel(&ToggleDebugPanel, window, cx);
+                }
+                // The element needs the room that an open response takes.
+                if let Some(detail) = &self.detail {
+                    self.run_script(
+                        Source::Panel(detail.page),
+                        "window.launcherCloseDetail?.()",
+                        cx,
+                    );
+                }
             }
             "location" => return self.locate(index, event.id, message, cx),
             _ => {}
@@ -1130,16 +1142,21 @@ impl ProjectPreview {
                     cx.notify();
                 }
             }
-            "swagger-fields" => {
+            action @ ("swagger-fields" | "api-name") => {
                 let Some(base) = self.config.api_docs_url.clone() else {
                     return Ok(Task::ready(Ok(json!({}))));
                 };
+                let is_name = action == "api-name";
                 let text = |name: &str| request[name].as_str().unwrap_or_default().to_string();
                 let (path, method) = (text("path"), text("method"));
                 let status = request["status"].to_string();
                 let api_docs = self.api_docs.clone();
                 let client = cx.http_client();
                 return Ok(cx.background_spawn(async move {
+                    if is_name {
+                        let name = api_docs.name(&client, &base, &path, &method).await?;
+                        return Ok(json!({ "name": name }));
+                    }
                     api_docs
                         .describe(&client, &base, &path, &method, &status)
                         .await
@@ -1155,12 +1172,10 @@ impl ProjectPreview {
                         .as_u64()
                         .and_then(|position| u32::try_from(position).ok())
                 };
-                let source = ResolvedSource {
+                let source = SourceLocation {
                     file,
                     line: position("line"),
                     column: position("column"),
-                    field: None,
-                    trace: None,
                 };
                 let directory = page.project.directory.clone();
                 let workspace = self.workspace.clone();
@@ -1300,68 +1315,13 @@ impl ProjectPreview {
         }
     }
 
-    fn trace_element(
-        &mut self,
-        index: usize,
-        id: Value,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(page) = self.pages.get_mut(index) else {
-            return;
-        };
-        let Some(web_view) = &page.web_view else {
-            return;
-        };
-        let styles = web_view.evaluate(&page_command(json!({ "action": "dom-styles", "id": id })));
-        let config = self.config.clone();
-        let project = page.project.clone();
-        let workspace = self.workspace.clone();
-        let workspace_window = self.workspace_window;
-        let preview_id = cx.entity_id();
-        page._status_timeout = Task::ready(());
-        page.status = Some(t("Finding the source code…").into());
-        cx.notify();
-        self.trace = cx.spawn_in(window, async move |this, cx| {
-            let result = async {
-                let styles = styles.await?;
-                let request = source_request(&project.id, &styles)?;
-                let (source, path) = cx
-                    .background_spawn(async move {
-                        let mut response = host::request(&config, &request).await?;
-                        let source: ResolvedSource =
-                            serde_json::from_value(response["source"].take())
-                                .context("the launcher host returned no source")?;
-                        let path = host::resolve_project_file(&project.directory, &source.file)?;
-                        anyhow::Ok((source, path))
-                    })
-                    .await?;
-                Self::open_source(&workspace, workspace_window, preview_id, source, path, cx).await
-            }
-            .await;
-            this.update(cx, |this, cx| {
-                if result.is_ok() {
-                    cx.emit(PreviewEvent::SourceOpened);
-                }
-                if let Some(page) = this.pages.get_mut(index) {
-                    page.status = None;
-                }
-                if let Err(error) = result {
-                    this.show_status(index, format!("{error:#}"), cx);
-                }
-                cx.notify();
-            })
-            .ok();
-        });
-    }
-
     /// Adding a tab reads the items beside it, so this must not run while the
     /// preview is being updated.
     async fn open_source(
         workspace: &WeakEntity<Workspace>,
         workspace_window: AnyWindowHandle,
         preview_id: EntityId,
-        source: ResolvedSource,
+        source: SourceLocation,
         path: PathBuf,
         cx: &mut AsyncWindowContext,
     ) -> Result<()> {
@@ -1400,16 +1360,6 @@ impl ProjectPreview {
                         .point_from_external_input(row, column);
                     editor.go_to_singleton_buffer_point(point, window, cx);
                 }
-            })?;
-        }
-        let summary = source.summary();
-        if !summary.is_empty() {
-            struct TraceToast;
-            workspace.update(cx, |workspace, cx| {
-                workspace.show_toast(
-                    Toast::new(NotificationId::unique::<TraceToast>(), summary).autohide(),
-                    cx,
-                )
             })?;
         }
         Ok(())
@@ -1523,10 +1473,35 @@ impl ProjectPreview {
             )
     }
 
+    /// Says that an AI operates the pages, and lets the user stop it.
+    fn render_activity(cx: &App) -> Option<impl IntoElement + use<>> {
+        let is_stopped = match crate::control::activity(cx) {
+            Activity::Idle => return None,
+            Activity::Operating => false,
+            Activity::Stopped => true,
+        };
+        let (text, action) = if is_stopped {
+            (t("AI Stopped"), t("Let AI Operate"))
+        } else {
+            (t("AI Is Operating"), t("Stop"))
+        };
+        Some(
+            h_flex()
+                .gap_1()
+                .child(Label::new(text).color(Color::Warning))
+                .child(
+                    Button::new("stop-control", action)
+                        .style(ButtonStyle::Filled)
+                        .on_click(move |_, _, cx| crate::control::set_stopped(!is_stopped, cx)),
+                ),
+        )
+    }
+
     pub fn render_tools(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         h_flex()
             .flex_none()
             .gap_1()
+            .children(Self::render_activity(cx))
             .child(
                 IconButton::new("reload-preview", IconName::RotateCw)
                     .tooltip(|_, cx| Tooltip::for_action(t("Reload Page"), &ReloadPreview, cx))
@@ -1537,13 +1512,7 @@ impl ProjectPreview {
             .child(
                 IconButton::new("pick-element", IconName::Crosshair)
                     .toggle_state(self.is_picking)
-                    .tooltip(|_, cx| {
-                        Tooltip::for_action(
-                            t("Pick an Element to Find Its Source"),
-                            &PickElement,
-                            cx,
-                        )
-                    })
+                    .tooltip(|_, cx| Tooltip::for_action(t("Pick an Element"), &PickElement, cx))
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.pick_element(&PickElement, window, cx);
                     })),
@@ -1656,7 +1625,7 @@ impl ProjectPreview {
             .map(PreviewPage::outer_size)
             .collect::<Vec<_>>();
         let panel_width = if self.shows_panel() {
-            MIN_SIDE_PANEL_WIDTH
+            self.side_width().unwrap_or(MIN_SIDE_PANEL_WIDTH)
         } else {
             0.
         };
@@ -1669,6 +1638,17 @@ impl ProjectPreview {
             let (width, _) = page.phone_size();
             page.set_zoom(phone_zoom(width, scale));
         }
+    }
+
+    fn side_width(&self) -> Option<f32> {
+        let width = self.layout.side_width?;
+        let phones_width: f32 = self
+            .pages
+            .iter()
+            .map(|page| page.outer_size().0 * MIN_PHONE_SCALE + PHONE_GAP)
+            .sum();
+        let maximum = self.page_area?.width.as_f32() - phones_width - PHONE_GAP;
+        Some(width.min(maximum).max(MIN_SIDE_PANEL_WIDTH))
     }
 
     fn measure_page_area(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -1843,12 +1823,25 @@ impl ProjectPreview {
                     }))
             })
             .collect::<Vec<_>>();
-        v_flex()
-            .flex_1()
-            .min_w(px(MIN_SIDE_PANEL_WIDTH))
+        let divider = div()
+            .id("side-panel-divider")
             .h_full()
-            .border_l_1()
-            .border_color(colors.border)
+            .w(px(6.))
+            .flex_none()
+            .bg(colors.border)
+            .cursor_col_resize()
+            .on_drag(DraggedSideDivider, |_, _, _, cx| cx.new(|_| Empty))
+            .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
+                if event.click_count() == 2 {
+                    this.layout.side_width = None;
+                    cx.emit(PreviewEvent::LayoutChanged);
+                    cx.notify();
+                }
+            }));
+        let panel = v_flex()
+            .flex_1()
+            .min_w_0()
+            .h_full()
             .when(tabs.len() > 1, |this| {
                 this.child(
                     h_flex()
@@ -1863,7 +1856,26 @@ impl ProjectPreview {
                 )
             })
             .children(self.render_detail())
-            .child(self.render_panel(self.active_panel))
+            .child(self.render_panel(self.active_panel));
+        h_flex()
+            .h_full()
+            .flex_1()
+            .min_w(px(self.side_width().unwrap_or(MIN_SIDE_PANEL_WIDTH)))
+            .child(divider)
+            .child(panel)
+    }
+
+    fn resize_side_panel(
+        &mut self,
+        event: &DragMoveEvent<DraggedSideDivider>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.layout.side_width = Some((event.bounds.right() - event.event.position.x).as_f32());
+        // What is remembered is the width that fits, not how far the mouse went.
+        self.layout.side_width = self.side_width();
+        cx.emit(PreviewEvent::LayoutChanged);
+        cx.notify();
     }
 
     fn render_bottom_panel(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -2056,32 +2068,6 @@ fn page_command(command: Value) -> String {
     format!("window.launcherCEFCommand({command})")
 }
 
-fn source_request(project_id: &str, styles: &Value) -> Result<Value> {
-    let source = styles
-        .get("source")
-        .and_then(Value::as_object)
-        .context("this element has no source location; start its service from the launcher")?;
-    let mut request = serde_json::Map::new();
-    for key in [
-        "file",
-        "line",
-        "column",
-        "relation",
-        "field",
-        "fields",
-        "componentSource",
-        "propParents",
-        "classes",
-    ] {
-        if let Some(value) = source.get(key) {
-            request.insert(key.to_string(), value.clone());
-        }
-    }
-    request.insert("action".to_string(), "resolve-source".into());
-    request.insert("id".to_string(), project_id.into());
-    Ok(Value::Object(request))
-}
-
 impl Render for ProjectPreview {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.is_hidden && self.is_tab {
@@ -2118,6 +2104,7 @@ impl Render for ProjectPreview {
                     .min_h_0()
                     .w_full()
                     .on_drag_move(cx.listener(Self::resize_panel))
+                    .on_drag_move(cx.listener(Self::resize_side_panel))
                     .child(
                         h_flex()
                             .relative()
@@ -2193,33 +2180,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn source_requests_use_the_previewed_project() -> Result<()> {
-        let styles = json!({
-            "source": { "file": "src/page.vue", "line": 3, "id": "other", "action": "clean" }
-        });
-        assert_eq!(
-            source_request("web", &styles)?,
-            json!({ "action": "resolve-source", "id": "web", "file": "src/page.vue", "line": 3 })
-        );
-        assert!(source_request("web", &json!({ "source": null })).is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn summarizes_traces() -> Result<()> {
-        let source: ResolvedSource = serde_json::from_value(json!({
-            "file": "src/page.vue",
-            "line": 12,
-            "column": 5,
-            "field": { "prop": "name" },
-            "trace": {
-                "steps": [{ "label": "变量" }, { "label": "GET /items", "field": "list[].name" }],
-                "chains": [{ "api": 1, "path": [0, 1] }, { "api": 9, "path": [] }]
+    fn source_positions_count_from_zero() {
+        let position = |line, column| {
+            SourceLocation {
+                file: "src/page.vue".into(),
+                line,
+                column,
             }
-        }))?;
-        assert_eq!(source.summary(), "name\nGET /items → list[].name");
-        assert_eq!(source.position(), Some((11, 4)));
-        Ok(())
+            .position()
+        };
+        assert_eq!(position(Some(12), Some(5)), Some((11, 4)));
+        assert_eq!(position(Some(12), None), Some((11, 0)));
+        assert_eq!(position(None, Some(5)), None);
     }
 
     #[test]

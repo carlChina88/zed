@@ -30,6 +30,35 @@ impl ApiDocs {
         method: &str,
         status: &str,
     ) -> Result<Value> {
+        let description = self
+            .find(client, base, path, |document, service, prefix| {
+                describe_operation(document, service, prefix, path, method, status)
+            })
+            .await?;
+        Ok(description.unwrap_or_else(|| json!({})))
+    }
+
+    /// What the documents call a request.
+    pub async fn name(
+        &self,
+        client: &Arc<dyn HttpClient>,
+        base: &Url,
+        path: &str,
+        method: &str,
+    ) -> Result<Option<String>> {
+        self.find(client, base, path, |document, _, prefix| {
+            operation_name(document, prefix, path, method)
+        })
+        .await
+    }
+
+    async fn find<T>(
+        &self,
+        client: &Arc<dyn HttpClient>,
+        base: &Url,
+        path: &str,
+        read: impl Fn(&Value, &Value, &str) -> Option<T>,
+    ) -> Result<Option<T>> {
         let config = self
             .document(client, base.join("v3/api-docs/swagger-config")?)
             .await?;
@@ -45,13 +74,11 @@ impl ApiDocs {
                 continue;
             }
             let document = self.document(client, base.join(document_path)?).await?;
-            if let Some(description) =
-                describe_operation(&document, service, prefix, path, method, status)
-            {
-                return Ok(description);
+            if let Some(found) = read(&document, service, prefix) {
+                return Ok(Some(found));
             }
         }
-        Ok(json!({}))
+        Ok(None)
     }
 
     async fn document(&self, client: &Arc<dyn HttpClient>, url: Url) -> Result<Arc<Value>> {
@@ -90,6 +117,16 @@ fn note(value: &Value) -> Option<&str> {
     value["description"]
         .as_str()
         .filter(|text| !text.is_empty())
+}
+
+fn operation_name(document: &Value, prefix: &str, path: &str, method: &str) -> Option<String> {
+    let operation = &find_route(&document["paths"], prefix, path, method)?[method];
+    operation["summary"]
+        .as_str()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .or_else(|| note(operation)?.lines().next())
+        .map(str::to_string)
 }
 
 fn describe_operation(
@@ -315,6 +352,7 @@ mod tests {
                 "/items/{id}": {
                     "get": {
                         "operationId": "getItem",
+                        "summary": "Item details",
                         "tags": ["items"],
                         "parameters": [
                             { "in": "query", "name": "page", "description": "Page", "schema": { "type": "integer" } }
@@ -336,6 +374,10 @@ mod tests {
                 }
             } }
         });
+        assert_eq!(
+            operation_name(&document, "/shop", "/shop/items/7", "get").as_deref(),
+            Some("Item details")
+        );
         let service = json!({ "name": "shop" });
         let description =
             describe_operation(&document, &service, "/shop", "/shop/items/7", "get", "200")

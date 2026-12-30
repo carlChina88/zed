@@ -8,6 +8,8 @@ mod api_docs;
 #[cfg(target_os = "macos")]
 mod config;
 #[cfg(target_os = "macos")]
+mod control;
+#[cfg(target_os = "macos")]
 mod host;
 #[cfg(target_os = "macos")]
 mod launcher;
@@ -36,7 +38,7 @@ gpui::actions!(
         ToggleToolWindowFullScreen,
         /// Reloads the page shown in the project preview.
         ReloadPreview,
-        /// Picks an element in the project preview and opens its source code.
+        /// Picks an element in the project preview to look at it in the debug panel.
         PickElement,
         /// Shows or hides the debug panel of the project preview.
         ToggleDebugPanel,
@@ -54,6 +56,7 @@ pub struct OpenPreview(pub usize);
 
 #[cfg(target_os = "macos")]
 pub fn init(cx: &mut App) {
+    control::init(cx);
     cx.observe_new(|workspace: &mut workspace::Workspace, _, _| {
         workspace.register_action(|workspace, _: &OpenLauncher, window, cx| {
             tool_window::ToolWindow::open(workspace, None, window, cx);

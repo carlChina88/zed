@@ -26,13 +26,17 @@ http_client.workspace = true
 i18n.workspace = true
 log.workspace = true
 menu.workspace = true
+net.workspace = true
 objc2.workspace = true
 objc2-app-kit = { workspace = true, features = [
     "NSAlert",
     "NSApplication",
+    "NSBitmapImageRep",
     "NSButton",
     "NSControl",
     "NSGraphics",
+    "NSImage",
+    "NSImageRep",
     "NSOpenPanel",
     "NSPanel",
     "NSResponder",
@@ -67,6 +71,7 @@ objc2-web-kit = { version = "=0.3.2", default-features = false, features = [
     "block2",
     "objc2-app-kit",
     "objc2-core-foundation",
+    "WKContentWorld",
     "WKDownload",
     "WKDownloadDelegate",
     "WKFrameInfo",
@@ -78,6 +83,7 @@ objc2-web-kit = { version = "=0.3.2", default-features = false, features = [
     "WKScriptMessage",
     "WKScriptMessageHandler",
     "WKSecurityOrigin",
+    "WKSnapshotConfiguration",
     "WKUIDelegate",
     "WKUserContentController",
     "WKUserScript",
