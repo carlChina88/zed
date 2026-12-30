@@ -12428,6 +12428,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "objc2-core-location"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ca347214e24bc973fc025fd0d36ebb179ff30536ed1f80252706db19ee452009"
+dependencies = [
+ "objc2 0.6.3",
+ "objc2-foundation 0.3.2",
+]
+
+[[package]]
 name = "objc2-core-media"
 version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -12637,6 +12647,20 @@ dependencies = [
  "bitflags 2.13.2",
  "block2 0.6.2",
  "objc2 0.6.3",
+ "objc2-foundation 0.3.2",
+]
+
+[[package]]
+name = "objc2-web-kit"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b2e5aaab980c433cf470df9d7af96a7b46a9d892d521a2cbbb2f8a4c16751e7f"
+dependencies = [
+ "bitflags 2.13.2",
+ "block2 0.6.2",
+ "objc2 0.6.3",
+ "objc2-app-kit 0.3.2",
+ "objc2-core-foundation",
  "objc2-foundation 0.3.2",
 ]
 
@@ -14728,6 +14752,38 @@ dependencies = [
  "util",
  "workspace",
  "zlog",
+]
+
+[[package]]
+name = "project_launcher"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "block2 0.6.2",
+ "db",
+ "editor",
+ "futures 0.3.34",
+ "gpui",
+ "gpui_http_client",
+ "i18n",
+ "log",
+ "objc2 0.6.3",
+ "objc2-app-kit 0.3.2",
+ "objc2-core-location",
+ "objc2-foundation 0.3.2",
+ "objc2-web-kit",
+ "paths",
+ "raw-window-handle",
+ "schemars 1.0.4",
+ "serde",
+ "serde_json",
+ "theme_settings",
+ "ui",
+ "url",
+ "util",
+ "workspace",
+ "zed_actions",
 ]
 
 [[package]]
@@ -23342,6 +23398,7 @@ dependencies = [
  "profiling",
  "project",
  "project_bookmarks",
+ "project_launcher",
  "project_panel",
  "project_symbols",
  "proto",

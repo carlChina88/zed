@@ -488,6 +488,34 @@
     },
   },
   {
+    "context": "ProjectPreview",
+    "use_key_equivalents": true,
+    "bindings": {
+      "cmd-r": "project_launcher::ReloadPreview",
+      "cmd-j": "project_launcher::ToggleDebugPanel",
+      "cmd-k": "project_launcher::PickElement",
+      "escape": "project_launcher::Dismiss",
+    },
+  },
+  {
+    "context": "ProjectPreview || ProjectToolWindow",
+    "use_key_equivalents": true,
+    "bindings": {
+      "cmd-1": ["project_launcher::OpenPreview", 0],
+      "cmd-2": ["project_launcher::OpenPreview", 1],
+      "cmd-3": ["project_launcher::OpenPreview", 2],
+    },
+  },
+  {
+    "context": "ProjectToolWindow",
+    "use_key_equivalents": true,
+    "bindings": {
+      "cmd-w": "project_launcher::HideToolWindow",
+      "cmd-shift-m": "project_launcher::OpenLauncher",
+      "ctrl-cmd-f": "project_launcher::ToggleToolWindowFullScreen",
+    },
+  },
+  {
     "context": "ProjectSearchBar",
     "use_key_equivalents": true,
     "bindings": {
@@ -758,7 +786,7 @@
       "ctrl-shift-tab": ["tab_switcher::Toggle", { "select_last": true }],
       "ctrl-tab": "tab_switcher::Toggle",
       "cmd-shift-p": "command_palette::Toggle",
-      "cmd-shift-m": "diagnostics::Deploy",
+      "cmd-shift-m": "project_launcher::OpenLauncher",
       "cmd-shift-e": "project_panel::ToggleFocus",
       "cmd-shift-b": "outline_panel::ToggleFocus",
       "ctrl-shift-g": "git_panel::ToggleFocus",
