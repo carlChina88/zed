@@ -51,9 +51,13 @@ impl Label {
     /// let my_label = Label::new("Hello, World!");
     /// ```
     pub fn new(label: impl Into<SharedString>) -> Self {
+        let label: SharedString = label.into();
+        let label = i18n::translate(label.as_ref())
+            .map(SharedString::new_static)
+            .unwrap_or(label);
         Self {
             base: LabelLike::new(),
-            label: label.into(),
+            label,
             render_code_spans: false,
         }
     }

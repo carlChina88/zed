@@ -216,6 +216,7 @@ impl VsCodeSettings {
             journal: None,
             language_models: None,
             line_indicator_format: None,
+            locale: None,
             log: None,
             node: self.node_binary_settings(),
 

@@ -3307,6 +3307,7 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let placeholder_text = i18n::translate(placeholder_text).unwrap_or(placeholder_text);
         let multibuffer = cx
             .new(|cx| MultiBuffer::singleton(cx.new(|cx| Buffer::local(placeholder_text, cx)), cx));
 

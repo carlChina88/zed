@@ -558,29 +558,32 @@ impl TerminalView {
         let context_menu = ContextMenu::build(window, cx, |menu, _, cx| {
             menu.context(self.focus_handle.clone())
                 .when(self.shows_workspace_actions(), |menu| {
-                    menu.action("New Terminal", Box::new(NewTerminal::default()))
+                    menu.action(i18n::t("New Terminal"), Box::new(NewTerminal::default()))
                         .action(
-                            "New Center Terminal",
+                            i18n::t("New Center Terminal"),
                             Box::new(NewCenterTerminal::default()),
                         )
                         .separator()
                 })
-                .action("Copy", Box::new(Copy))
+                .action(i18n::t("Copy"), Box::new(Copy))
                 .when(
                     !self.read_only && !matches!(self.mode, TerminalMode::Embedded { .. }),
                     |menu| {
-                        menu.action("Paste", Box::new(Paste))
-                            .action("Paste Text", Box::new(PasteText))
+                        menu.action(i18n::t("Paste"), Box::new(Paste))
+                            .action(i18n::t("Paste Text"), Box::new(PasteText))
                     },
                 )
-                .action("Select All", Box::new(SelectAll))
-                .action("Open Output in Editor", Box::new(OpenOutputInEditor))
+                .action(i18n::t("Select All"), Box::new(SelectAll))
+                .action(i18n::t("Open Output in Editor"), Box::new(OpenOutputInEditor))
                 .when(has_selection, |menu| {
-                    menu.action("Open Selection in Editor", Box::new(OpenSelectionInEditor))
+                    menu.action(
+                        i18n::t("Open Selection in Editor"),
+                        Box::new(OpenSelectionInEditor),
+                    )
                 })
                 .when(
                     !self.read_only && !matches!(self.mode, TerminalMode::Embedded { .. }),
-                    |menu| menu.action("Clear", Box::new(Clear)),
+                    |menu| menu.action(i18n::t("Clear"), Box::new(Clear)),
                 )
                 .when(
                     has_selection
@@ -588,13 +591,15 @@ impl TerminalView {
                         && !matches!(self.mode, TerminalMode::Embedded { .. })
                         && AgentSettings::try_get(cx).is_some_and(|settings| settings.enabled(cx)),
                     |menu| {
-                        menu.separator()
-                            .action("Add to Agent Thread", Box::new(AddSelectionToThread))
+                        menu.separator().action(
+                            i18n::t("Add to Agent Thread"),
+                            Box::new(AddSelectionToThread),
+                        )
                     },
                 )
                 .when(self.shows_workspace_actions(), |menu| {
                     menu.separator().action(
-                        "Close Terminal Tab",
+                        i18n::t("Close Terminal Tab"),
                         Box::new(CloseActiveItem {
                             save_intent: None,
                             close_pinned: true,

@@ -840,6 +840,7 @@ fn main() {
         #[cfg(debug_assertions)]
         watch_languages(fs.clone(), app_state.languages.clone(), cx);
 
+        zed::sync_locale_from_settings(cx);
         let menus = app_menus(cx);
         cx.set_menus(menus);
 

@@ -2167,14 +2167,21 @@ pub fn handle_keymap_file_changes(
     let mut old_helix_enabled = vim_mode_setting::HelixModeSetting::get_global(cx).0;
     let mut old_disable_ai = DisableAiSettings::get_global(cx).disable_ai;
 
+    sync_locale_from_settings(cx);
+
     cx.observe_global::<SettingsStore>(move |cx| {
         let new_base_keymap = *BaseKeymap::get_global(cx);
         let new_vim_enabled = VimModeSetting::get_global(cx).0;
         let new_helix_enabled = vim_mode_setting::HelixModeSetting::get_global(cx).0;
         let new_disable_ai = DisableAiSettings::get_global(cx).disable_ai;
+        let locale_changed = sync_locale_from_settings(cx);
 
-        if new_disable_ai != old_disable_ai {
+        if new_disable_ai != old_disable_ai || locale_changed {
             reload_menus(cx);
+        }
+
+        if locale_changed {
+            cx.refresh_windows();
         }
 
         if new_base_keymap != old_base_keymap
@@ -2361,6 +2368,22 @@ fn show_markdown_app_notification<F>(
     })
 }
 
+pub fn sync_locale_from_settings(cx: &App) -> bool {
+    let target_locale = match settings::LocaleSetting::get_global(cx).0 {
+        settings::LocaleContent::ZhCn => i18n::Locale::ZhCn,
+        settings::LocaleContent::En => i18n::Locale::En,
+    };
+    if i18n::locale() != target_locale {
+        if target_locale == i18n::Locale::ZhCn {
+            i18n::reload();
+        }
+        i18n::set_locale(target_locale);
+        true
+    } else {
+        false
+    }
+}
+
 fn reload_menus(cx: &mut App) {
     let menus = app_menus(cx);
     cx.set_menus(menus);
@@ -2378,7 +2401,7 @@ fn reload_keymaps(cx: &mut App, mut user_key_bindings: Vec<KeyBinding>) {
     // On Windows, this is set in the `update_jump_list` method of the `HistoryManager`.
     #[cfg(not(target_os = "windows"))]
     cx.set_dock_menu(vec![gpui::MenuItem::action(
-        "New Window",
+        i18n::t("New Window"),
         workspace::NewWindow,
     )]);
     // todo: nicer api here?

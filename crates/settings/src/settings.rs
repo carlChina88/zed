@@ -69,6 +69,15 @@ impl Settings for CopilotSettings {
     }
 }
 
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, RegisterSetting)]
+pub struct LocaleSetting(pub LocaleContent);
+
+impl Settings for LocaleSetting {
+    fn from_settings(content: &SettingsContent) -> Self {
+        Self(content.locale.unwrap_or_default())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ActiveSettingsProfileName(pub String);
 

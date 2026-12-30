@@ -4973,6 +4973,7 @@ dependencies = [
  "editor",
  "futures-lite 2.6.1",
  "gpui",
+ "i18n",
  "indoc",
  "itertools 0.14.0",
  "language",
@@ -5504,6 +5505,7 @@ dependencies = [
  "git",
  "gpui",
  "gpui_sum_tree",
+ "i18n",
  "indoc",
  "itertools 0.14.0",
  "language",
@@ -7160,6 +7162,7 @@ dependencies = [
  "git",
  "git_ui_core",
  "gpui",
+ "i18n",
  "indoc",
  "itertools 0.14.0",
  "language",
@@ -8620,6 +8623,13 @@ dependencies = [
  "tokio",
  "tower-service",
  "tracing",
+]
+
+[[package]]
+name = "i18n"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
 ]
 
 [[package]]
@@ -13063,6 +13073,7 @@ dependencies = [
  "fuzzy",
  "git",
  "gpui",
+ "i18n",
  "language",
  "log",
  "lsp",
@@ -14735,6 +14746,7 @@ dependencies = [
  "git_ui",
  "git_ui_core",
  "gpui",
+ "i18n",
  "itertools 0.14.0",
  "language",
  "log",
@@ -16759,6 +16771,7 @@ dependencies = [
  "fs",
  "futures 0.3.34",
  "gpui",
+ "i18n",
  "itertools 0.14.0",
  "language",
  "log",
@@ -17209,6 +17222,7 @@ dependencies = [
  "gpui_http_client",
  "heck 0.5.0",
  "http_proxy",
+ "i18n",
  "itertools 0.14.0",
  "language",
  "language_model",
@@ -18801,6 +18815,7 @@ dependencies = [
  "editor",
  "futures 0.3.34",
  "gpui",
+ "i18n",
  "itertools 0.14.0",
  "language",
  "log",
@@ -19984,6 +19999,7 @@ dependencies = [
  "gpui",
  "gpui-macros",
  "gpui_util",
+ "i18n",
  "icons",
  "itertools 0.14.0",
  "log",
@@ -22661,6 +22677,7 @@ dependencies = [
  "git",
  "gpui",
  "gpui_http_client",
+ "i18n",
  "itertools 0.14.0",
  "language",
  "log",
@@ -23283,6 +23300,7 @@ dependencies = [
  "gpui_platform",
  "gpui_tokio",
  "hang_telemetry",
+ "i18n",
  "image",
  "image_viewer",
  "input_latency_ui",

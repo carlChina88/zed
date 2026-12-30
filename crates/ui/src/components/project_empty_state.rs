@@ -47,7 +47,11 @@ impl ProjectEmptyState {
 impl RenderOnce for ProjectEmptyState {
     fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
         let id = format!("empty-state-{}", self.label);
-        let label = format!("Choose one of the options below to use the {}", self.label);
+        let label = if i18n::is_zh_cn() {
+            format!("选择以下任一选项以使用{}", i18n::t_owned(self.label.as_ref()))
+        } else {
+            format!("Choose one of the options below to use the {}", self.label)
+        };
 
         v_flex()
             .id(id)

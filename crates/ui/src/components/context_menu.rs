@@ -102,9 +102,13 @@ pub struct ContextMenuEntry {
 
 impl ContextMenuEntry {
     pub fn new(label: impl Into<SharedString>) -> Self {
+        let label: SharedString = label.into();
+        let label = i18n::translate(label.as_ref())
+            .map(SharedString::new_static)
+            .unwrap_or(label);
         ContextMenuEntry {
             toggle: None,
-            label: label.into(),
+            label,
             icon: None,
             custom_icon_path: None,
             custom_icon_svg: None,

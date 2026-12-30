@@ -27,7 +27,10 @@ impl From<SharedString> for Title {
 impl RenderOnce for Title {
     fn render(self, window: &mut Window, cx: &mut App) -> impl gpui::IntoElement {
         match self {
-            Title::Str(title) => title.into_any_element(),
+            Title::Str(title) => i18n::translate(title.as_ref())
+                .map(SharedString::new_static)
+                .unwrap_or(title)
+                .into_any_element(),
             Title::Callback(element) => element(window, cx),
         }
     }
