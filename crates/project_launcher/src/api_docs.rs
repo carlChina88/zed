@@ -1,6 +1,7 @@
 use anyhow::{Context as _, Result};
 use futures::AsyncReadExt as _;
 use http_client::{AsyncBody, HttpClient};
+use regex::Regex;
 use serde_json::{Map, Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -12,6 +13,7 @@ use url::Url;
 const DOCUMENT_LIFETIME: Duration = Duration::from_secs(300);
 const SCHEMA_PREFIX: &str = "#/components/schemas/";
 const MAX_SCHEMA_DEPTH: usize = 64;
+const LABEL_PATTERN: &str = r"([A-Za-z0-9_]+)\s*[:：=\-—]+\s*([^\s,，;；、/|()（）\[\]【】:：=]+)";
 
 /// The OpenAPI documents of the services behind the previewed pages.
 #[derive(Default)]
@@ -38,16 +40,21 @@ impl ApiDocs {
         Ok(description.unwrap_or_else(|| json!({})))
     }
 
-    /// What the documents call a request.
-    pub async fn name(
+    /// What the documents call a request and the values of its parameters.
+    pub async fn outline(
         &self,
         client: &Arc<dyn HttpClient>,
         base: &Url,
         path: &str,
         method: &str,
-    ) -> Result<Option<String>> {
+    ) -> Result<Option<(Option<String>, BTreeMap<String, BTreeMap<String, String>>)>> {
+        let label = Regex::new(LABEL_PATTERN)?;
         self.find(client, base, path, |document, _, prefix| {
-            operation_name(document, prefix, path, method)
+            let operation = &find_route(&document["paths"], prefix, path, method)?[method];
+            Some((
+                operation_name(operation),
+                value_labels(operation, &document["components"]["schemas"], &label),
+            ))
         })
         .await
     }
@@ -119,14 +126,43 @@ fn note(value: &Value) -> Option<&str> {
         .filter(|text| !text.is_empty())
 }
 
-fn operation_name(document: &Value, prefix: &str, path: &str, method: &str) -> Option<String> {
-    let operation = &find_route(&document["paths"], prefix, path, method)?[method];
+fn operation_name(operation: &Value) -> Option<String> {
     operation["summary"]
         .as_str()
         .map(str::trim)
         .filter(|name| !name.is_empty())
         .or_else(|| note(operation)?.lines().next())
         .map(str::to_string)
+}
+
+/// The labels that the descriptions of parameters give to their values, as in
+/// "Status: 0:closed, 1:open".
+fn value_labels(
+    operation: &Value,
+    schemas: &Value,
+    label: &Regex,
+) -> BTreeMap<String, BTreeMap<String, String>> {
+    let body = describe_schema(
+        &operation["requestBody"]["content"]["application/json"]["schema"],
+        schemas,
+    );
+    let parameters = array(&operation["parameters"])
+        .iter()
+        .filter_map(|parameter| Some((parameter["name"].as_str()?, note(parameter)?)));
+    let fields = object(&body["notes"])
+        .filter(|(name, _)| !name.contains(['.', '[']))
+        .filter_map(|(name, note)| Some((name.as_str(), note.as_str()?)));
+    parameters
+        .chain(fields)
+        .map(|(name, note)| {
+            let labels = label
+                .captures_iter(note)
+                .map(|found| (found[1].to_string(), found[2].trim().to_string()))
+                .collect::<BTreeMap<_, _>>();
+            (name.to_string(), labels)
+        })
+        .filter(|(_, labels)| !labels.is_empty())
+        .collect()
 }
 
 fn describe_operation(
@@ -346,6 +382,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn reads_the_labels_of_values() -> Result<()> {
+        let operation = json!({
+            "parameters": [
+                { "name": "kind", "description": "类型：FOOD:外卖,SHOP:超市;MINE:我的" },
+                { "name": "page", "description": "Page" }
+            ],
+            "requestBody": { "content": { "application/json": { "schema": {
+                "type": "object",
+                "properties": { "status": { "type": "integer", "description": "状态 0-关闭 1-开启" } }
+            } } } }
+        });
+        let labels = value_labels(&operation, &json!({}), &Regex::new(LABEL_PATTERN)?);
+        assert_eq!(
+            json!(labels),
+            json!({
+                "kind": { "FOOD": "外卖", "SHOP": "超市", "MINE": "我的" },
+                "status": { "0": "关闭", "1": "开启" }
+            })
+        );
+        Ok(())
+    }
+
+    #[test]
     fn describes_operations() -> Result<()> {
         let document = json!({
             "paths": {
@@ -374,10 +433,8 @@ mod tests {
                 }
             } }
         });
-        assert_eq!(
-            operation_name(&document, "/shop", "/shop/items/7", "get").as_deref(),
-            Some("Item details")
-        );
+        let operation = &document["paths"]["/items/{id}"]["get"];
+        assert_eq!(operation_name(operation).as_deref(), Some("Item details"));
         let service = json!({ "name": "shop" });
         let description =
             describe_operation(&document, &service, "/shop", "/shop/items/7", "get", "200")

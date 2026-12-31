@@ -6,6 +6,7 @@ use std::{
 use path::rel_path::RelPath;
 
 const SUGGESTIONS_BY_EXTENSION_ID: &[(&str, &[&str])] = &[
+    ("arkts", &["ets"]),
     ("asciidoc", &["adoc", "asciidoc"]),
     ("astro", &["astro"]),
     ("beancount", &["bean", "beancount"]),

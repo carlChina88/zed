@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{collections::HashSet, path::Path, sync::Arc};
 
 use db::kvp::KeyValueStore;
 use editor::Editor;
@@ -10,7 +10,7 @@ use markdown::{Markdown, MarkdownElement};
 use project::lsp_store::LspStoreEvent;
 use settings::Settings as _;
 use ui::prelude::*;
-use util::ResultExt;
+use util::{ResultExt, paths::PathStyle, rel_path::RelPath};
 use workspace::notifications::{
     NotificationId, markdown_style, simple_message_notification::MessageNotification,
 };
@@ -30,13 +30,26 @@ pub(crate) fn init(cx: &mut App) {
             }
         })
         .detach();
-        cx.subscribe_self(|workspace, event, cx| {
-            if let WorkspaceEvent::ItemAdded { item } = event
-                && let Some(editor) = item.downcast::<Editor>()
-                && let Some(buffer) = editor.read(cx).buffer().read(cx).as_singleton()
+        let mut activated_buffers = HashSet::new();
+        cx.subscribe_self(move |workspace, event, cx| {
+            let item = match event {
+                WorkspaceEvent::ItemAdded { item } => Some(item.boxed_clone()),
+                // Restored tabs are not active yet when they are added.
+                WorkspaceEvent::ActiveItemChanged => workspace.active_item(cx),
+                _ => None,
+            };
+            let Some(buffer) = item
+                .and_then(|item| item.downcast::<Editor>())
+                .and_then(|editor| editor.read(cx).buffer().read(cx).as_singleton())
+            else {
+                return;
+            };
+            if matches!(event, WorkspaceEvent::ActiveItemChanged)
+                && !activated_buffers.insert(buffer.entity_id())
             {
-                suggest_for_buffer(workspace, buffer, cx);
+                return;
             }
+            suggest_for_buffer(workspace, buffer, cx);
         })
         .detach();
         cx.subscribe(
@@ -154,18 +167,24 @@ fn suggest_for_buffer(
             if language_exists {
                 return;
             }
+            // The path of a file that was opened on its own, without its folder, is empty.
+            let Some(file_name) =
+                RelPath::new(Path::new(file.file_name(cx)), PathStyle::local()).log_err()
+            else {
+                return;
+            };
             let Some(SuggestedExtension {
                 extension_id,
                 file_name_or_extension,
-            }) = extension_suggest::suggest_extension(file.path())
+            }) = extension_suggest::suggest_extension(&file_name)
             else {
                 return;
             };
             show_suggestion(workspace, &extension_id, cx, |cx| {
                 MessageNotification::new(
-                    format!(
-                        "Do you want to install the recommended '{extension_id}' extension for '{file_name_or_extension}' files?"
-                    ),
+                    i18n::t("Do you want to install the recommended '{extension}' extension for '{file}' files?")
+                        .replace("{extension}", &extension_id)
+                        .replace("{file}", &file_name_or_extension),
                     cx,
                 )
                 .primary_message("Yes, install extension")
@@ -263,6 +282,7 @@ mod tests {
     use util::path;
     use util::rel_path::rel_path;
     use workspace::{AppState, SplitDirection};
+    use workspace::{OpenOptions, OpenVisible};
 
     const EMMET_EXTENSION_ID: &str = "emmet";
 
@@ -305,6 +325,40 @@ mod tests {
         });
         cx.run_until_parked();
 
+        assert_eq!(
+            notification_ids(&workspace, cx),
+            vec![notification_id(EMMET_EXTENSION_ID)]
+        );
+    }
+
+    #[gpui::test]
+    async fn test_language_suggestion_when_inactive_tab_is_activated(cx: &mut TestAppContext) {
+        let app_state = init_test(cx);
+        let (workspace, cx) = open_test_workspace(&app_state, cx).await;
+
+        open_file(&workspace, "main.rs", cx).await;
+        let worktree_id = worktree_id(&workspace, cx);
+        let item = workspace
+            .update_in(cx, |workspace, window, cx| {
+                workspace.open_path_preview(
+                    (worktree_id, rel_path("index.html")),
+                    None,
+                    false,
+                    false,
+                    false,
+                    window,
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(notification_ids(&workspace, cx), Vec::new());
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.activate_item(item.as_ref(), true, true, window, cx);
+        });
+        cx.run_until_parked();
         assert_eq!(
             notification_ids(&workspace, cx),
             vec![notification_id(EMMET_EXTENSION_ID)]
@@ -727,6 +781,38 @@ mod tests {
         let (workspace, cx) = open_test_workspace(&app_state, cx).await;
 
         open_file(&workspace, "main.gleam", cx).await;
+
+        assert_eq!(
+            notification_ids(&workspace, cx),
+            vec![notification_id("gleam")]
+        );
+    }
+
+    #[gpui::test]
+    async fn test_file_suggestion_for_file_outside_of_project(cx: &mut TestAppContext) {
+        let app_state = init_test(cx);
+        let (workspace, cx) = open_test_workspace(&app_state, cx).await;
+        app_state
+            .fs
+            .as_fake()
+            .insert_tree(path!("/elsewhere"), json!({ "main.gleam": "" }))
+            .await;
+
+        workspace
+            .update_in(cx, |workspace, window, cx| {
+                workspace.open_abs_path(
+                    path!("/elsewhere/main.gleam").into(),
+                    OpenOptions {
+                        visible: Some(OpenVisible::None),
+                        ..Default::default()
+                    },
+                    window,
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+        cx.run_until_parked();
 
         assert_eq!(
             notification_ids(&workspace, cx),

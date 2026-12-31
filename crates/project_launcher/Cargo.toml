@@ -92,6 +92,7 @@ objc2-web-kit = { version = "=0.3.2", default-features = false, features = [
     "WKWindowFeatures",
 ] }
 paths.workspace = true
+regex.workspace = true
 raw-window-handle = "0.6"
 schemars.workspace = true
 serde.workspace = true

@@ -18,6 +18,8 @@ mod location;
 #[cfg(target_os = "macos")]
 mod preview_item;
 #[cfg(target_os = "macos")]
+mod request_sources;
+
 mod resources;
 #[cfg(target_os = "macos")]
 mod tool_window;

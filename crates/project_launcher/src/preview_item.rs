@@ -8,6 +8,7 @@ use crate::{
     control::Activity,
     host,
     location::{self, LocationRequest},
+    request_sources::RequestSources,
     resources::Resources,
     tool_window::ToolWindow,
     web_view::{Origin, WebView, WebViewEvent},
@@ -100,6 +101,7 @@ pub struct ProjectPreview {
     is_tab: bool,
     config: Arc<LauncherConfig>,
     api_docs: Arc<ApiDocs>,
+    request_sources: Arc<RequestSources>,
     resources: Option<Resources>,
     title: SharedString,
     pages: Vec<PreviewPage>,
@@ -380,6 +382,7 @@ impl ProjectPreview {
             is_tab: false,
             config,
             api_docs: Arc::default(),
+            request_sources: Arc::default(),
             resources: None,
             title: group.title.into(),
             pages: group
@@ -1142,24 +1145,49 @@ impl ProjectPreview {
                     cx.notify();
                 }
             }
-            action @ ("swagger-fields" | "api-name") => {
+            "swagger-fields" => {
                 let Some(base) = self.config.api_docs_url.clone() else {
                     return Ok(Task::ready(Ok(json!({}))));
                 };
-                let is_name = action == "api-name";
                 let text = |name: &str| request[name].as_str().unwrap_or_default().to_string();
                 let (path, method) = (text("path"), text("method"));
                 let status = request["status"].to_string();
                 let api_docs = self.api_docs.clone();
                 let client = cx.http_client();
                 return Ok(cx.background_spawn(async move {
-                    if is_name {
-                        let name = api_docs.name(&client, &base, &path, &method).await?;
-                        return Ok(json!({ "name": name }));
-                    }
                     api_docs
                         .describe(&client, &base, &path, &method, &status)
                         .await
+                }));
+            }
+            "api-name" => {
+                let base = self.config.api_docs_url.clone();
+                let text = |name: &str| request[name].as_str().unwrap_or_default().to_string();
+                let (path, method, route) = (text("path"), text("method"), text("page"));
+                let directory = page.project.directory.clone();
+                let api_docs = self.api_docs.clone();
+                let request_sources = self.request_sources.clone();
+                let client = cx.http_client();
+                return Ok(cx.background_spawn(async move {
+                    // Either of the two is worth showing without the other.
+                    let mut answer = request_sources
+                        .describe(&directory, &path, &method, &route)
+                        .await
+                        .log_err()
+                        .unwrap_or_else(|| json!({}));
+                    if let Some(base) = base
+                        && let Some((name, labels)) = api_docs
+                            .outline(&client, &base, &path, &method)
+                            .await
+                            .log_err()
+                            .flatten()
+                    {
+                        if answer["name"].is_null() {
+                            answer["name"] = json!(name);
+                        }
+                        answer["labels"] = json!(labels);
+                    }
+                    Ok(answer)
                 }));
             }
             "open-source" => {
